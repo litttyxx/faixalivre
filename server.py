@@ -51,13 +51,13 @@ def run(j,url,playlist,fmt):
     try:
         args=['yt-dlp','--ignore-config','--js-runtimes','node','--no-simulate','--newline','--progress',
               '--progress-template','download:P%(progress._percent_str)s','--print','before_dl:M%(id)s %(duration_string)s %(title)s',
-              '--windows-filenames','--abort-on-error','--socket-timeout','20','--yes-playlist' if playlist else '--no-playlist',
+              '--extractor-retries','1','--sleep-requests','1','--sleep-interval','3','--max-sleep-interval','5','--windows-filenames','--abort-on-error','--socket-timeout','20','--yes-playlist' if playlist else '--no-playlist',
               '-o','%(autonumber)04d - %(title).100B [%(id)s].%(ext)s',*opts,'--',url]
-        with subprocess.Popen(args,cwd=d,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as proc:
-            blocked=False
+        with subprocess.Popen(args,cwd=d,env={'PATH':os.environ['PATH'],'HOME':str(d),'LANG':'C.UTF-8'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as proc:
+            blocked=set()
             for line in proc.stdout:
                 if 'HTTP Error 429' in line or 'HTTP Error 403' in line or 'not a bot' in line:
-                    blocked=True
+                    blocked.add('429' if 'HTTP Error 429' in line else '403' if 'HTTP Error 403' in line else 'login')
                 if line.startswith('ERROR:'): print(line.strip(),flush=True)
                 m=re.match(r'M([\w-]{11}) (\S+) (.+)',line)
                 if m: state.update(video=m[1],duration=m[2],title=m[3],message='Baixando…',percent=None)
@@ -65,7 +65,9 @@ def run(j,url,playlist,fmt):
                 if p: state.update(percent=float(p[1]),message='Processando item…')
             if proc.wait():
                 if blocked:
-                    state.update(error=True,message='O YouTube recusou a solicitação do servidor. Nenhum arquivo foi gerado. Tente mais tarde.')
+                    codes=', '.join(sorted(blocked))
+                    print('YouTube: '+codes,flush=True)
+                    state.update(error=True,message=f'O YouTube recusou o acesso ({codes}). Tente mais tarde ou selecione Arquivo do dispositivo se já tiver a mídia.')
                     return
                 raise ValueError()
         state.update(message='Preparando arquivo…',percent=None)
@@ -179,4 +181,6 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(f,self.wfile)
 
 if __name__=='__main__':
+    import importlib.metadata as meta
+    print('FaixaLivre yt-dlp='+meta.version('yt-dlp')+' ejs='+meta.version('yt-dlp-ejs')+' node='+subprocess.check_output(['node','-v'],text=True).strip(),flush=True)
     ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','10000'))),Handler).serve_forever()
