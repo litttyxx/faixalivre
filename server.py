@@ -79,6 +79,29 @@ def run(j,url,playlist,fmt):
         jobs.pop(j,None)
         shutil.rmtree(d,ignore_errors=True)
 
+def convert(j,d,fmt):
+    state=jobs[j]
+    src=d/'input'
+    audio=fmt.startswith('a')
+    out=d/('audio.mp3' if audio else 'video.mp4')
+    try:
+        opts=['-map','0:a:0','-ac','2','-c:a','libmp3lame','-b:a',fmt[1:]+'k'] if audio else [
+            '-map','0:V:0','-map','0:a:0?','-vf',f"scale=w='min(1920,iw)':h='min({fmt[1:]},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            '-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-crf','23','-c:a','aac','-movflags','+faststart']
+        subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-threads','1','-filter_threads','1','-protocol_whitelist','file',
+            '-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac,avi','-i',str(src),
+            '-map_metadata','-1',*opts,'-threads','1',str(out)],env={'PATH':os.environ['PATH']},check=True,timeout=900,stderr=subprocess.DEVNULL)
+        if out.stat().st_size<128: raise ValueError()
+        state.update(ready=True,path=out,message='Pronto')
+    except Exception:
+        state.update(error=True,message='Não foi possível converter. Confira se há uma faixa de áudio ou vídeo compatível com o formato escolhido.')
+    finally:
+        src.unlink(missing_ok=True)
+        slot.release()
+        time.sleep(1800)
+        jobs.pop(j,None)
+        shutil.rmtree(d,ignore_errors=True)
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def end_headers(self):
@@ -98,6 +121,31 @@ class Handler(BaseHTTPRequestHandler):
     def auth(self):
         return authorized(self.headers.get('Authorization',''))
     def do_POST(self):
+        if self.path.startswith('/convert/') and self.auth():
+            fmt=self.path[9:]
+            if fmt not in ('a128','a192','a320','v480','v720','v1080'): return self.reply({},400)
+            try: n=int(self.headers.get('Content-Length',0))
+            except ValueError: return self.reply({},400)
+            if not 0<n<=50*1024**2: return self.reply({},413)
+            if not slot.acquire(False): return self.reply({},429)
+            d=None
+            try:
+                self.connection.settimeout(90)
+                d=Path(tempfile.mkdtemp())
+                with (d/'input').open('wb') as f:
+                    while n:
+                        part=self.rfile.read(min(n,65536))
+                        if not part: raise ValueError()
+                        f.write(part)
+                        n-=len(part)
+                j=secrets.token_hex(24)
+                jobs[j]=dict(message='Convertendo arquivo…')
+                threading.Thread(target=convert,args=(j,d,fmt),daemon=True).start()
+            except Exception:
+                if d: shutil.rmtree(d,ignore_errors=True)
+                slot.release()
+                return self.reply({},400)
+            return self.reply(dict(id=j))
         if self.path!='/start' or not self.auth(): return self.reply({},403)
         try:
             n=int(self.headers.get('Content-Length',0))
