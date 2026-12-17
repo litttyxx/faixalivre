@@ -1,3 +1,4 @@
+import hmac
 import json, os, re, secrets, shutil, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
@@ -8,6 +9,14 @@ key=os.environ['ONDA_KEY']
 if len(key)<24: raise ValueError('Use uma chave aleatória de pelo menos 24 caracteres')
 jobs={}
 slot=threading.Lock()
+
+def authorized(header):
+    token=header.removeprefix('Bearer ')
+    if token==header: return False
+    if secrets.compare_digest(token.encode(),key.encode()): return True
+    ts,_,sig=token.partition('.')
+    if not re.fullmatch('[0-9]{10}',ts) or not 0<int(ts)-time.time()<=7320: return False
+    return secrets.compare_digest(sig.encode(),hmac.digest(key.encode(),ts.encode(),'sha256').hex().encode())
 
 def target(url,playlist):
     u=urlsplit(url)
@@ -44,13 +53,21 @@ def run(j,url,playlist,fmt):
               '--progress-template','download:P%(progress._percent_str)s','--print','before_dl:M%(id)s %(duration_string)s %(title)s',
               '--windows-filenames','--abort-on-error','--socket-timeout','20','--yes-playlist' if playlist else '--no-playlist',
               '-o','%(autonumber)04d - %(title).100B [%(id)s].%(ext)s',*opts,'--',url]
-        with subprocess.Popen(args,cwd=d,stdout=subprocess.PIPE,text=True) as proc:
+        with subprocess.Popen(args,cwd=d,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as proc:
+            blocked=False
             for line in proc.stdout:
+                if 'HTTP Error 429' in line or 'HTTP Error 403' in line or 'not a bot' in line:
+                    blocked=True
+                if line.startswith('ERROR:'): print(line.strip(),flush=True)
                 m=re.match(r'M([\w-]{11}) (\S+) (.+)',line)
                 if m: state.update(video=m[1],duration=m[2],title=m[3],message='Baixando…',percent=None)
                 p=re.match(r'P\s*([\d.]+)%',line)
                 if p: state.update(percent=float(p[1]),message='Processando item…')
-            if proc.wait(): raise ValueError()
+            if proc.wait():
+                if blocked:
+                    state.update(error=True,message='O YouTube recusou a solicitação do servidor. Nenhum arquivo foi gerado. Tente mais tarde.')
+                    return
+                raise ValueError()
         state.update(message='Preparando arquivo…',percent=None)
         path=package(d,ext,playlist)
         state.update(path=path,ready=True,message='Pronto')
@@ -79,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
     def auth(self):
-        return secrets.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+key).encode())
+        return authorized(self.headers.get('Authorization',''))
     def do_POST(self):
         if self.path!='/start' or not self.auth(): return self.reply({},403)
         try:
