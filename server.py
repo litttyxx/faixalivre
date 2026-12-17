@@ -1,7 +1,7 @@
 import hmac
 import json, os, re, secrets, shutil, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
-from urllib.parse import urlsplit,parse_qs
+from urllib.parse import urlsplit,parse_qs,quote
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 
 origin='https://faixalivre.hardyhero128.chatgpt.site'
@@ -44,10 +44,8 @@ def package(folder,ext,playlist):
 def run(j,url,playlist,fmt):
     d=Path(tempfile.mkdtemp())
     state=jobs[j]
-    audio=fmt.startswith('a')
-    ext='mp3' if audio else 'mp4'
-    opts=['-f','ba/b','-x','--audio-format','mp3','--audio-quality',fmt[1:]+'K'] if audio else [
-        '-f',f'bv[ext=mp4][height<={fmt[1:]}]+ba[ext=m4a]/b[ext=mp4][height<={fmt[1:]}]','--merge-output-format','mp4']
+    ext='mp3'
+    opts=['-f','ba/b','-x','--audio-format','mp3','--audio-quality',fmt[1:]+'K','--embed-metadata']
     try:
         args=['yt-dlp','--ignore-config','--js-runtimes','node','--no-simulate','--newline','--progress',
               '--progress-template','download:P%(progress._percent_str)s','--print','before_dl:M%(id)s %(duration_string)s %(title)s',
@@ -67,7 +65,7 @@ def run(j,url,playlist,fmt):
                 if blocked:
                     codes=', '.join(sorted(blocked))
                     print('YouTube: '+codes,flush=True)
-                    state.update(error=True,message=f'O YouTube recusou o acesso ({codes}). Tente mais tarde ou selecione Arquivo do dispositivo se já tiver a mídia.')
+                    state.update(error=True,message=f'O YouTube recusou o acesso ({codes}). Nenhum arquivo foi gerado. Tente novamente mais tarde.')
                     return
                 raise ValueError()
         state.update(message='Preparando arquivo…',percent=None)
@@ -76,29 +74,6 @@ def run(j,url,playlist,fmt):
     except Exception:
         state.update(error=True,message='Falha no processamento. Confira a disponibilidade dos itens e o espaço no servidor.')
     finally:
-        slot.release()
-        time.sleep(1800)
-        jobs.pop(j,None)
-        shutil.rmtree(d,ignore_errors=True)
-
-def convert(j,d,fmt):
-    state=jobs[j]
-    src=d/'input'
-    audio=fmt.startswith('a')
-    out=d/('audio.mp3' if audio else 'video.mp4')
-    try:
-        opts=['-map','0:a:0','-ac','2','-c:a','libmp3lame','-b:a',fmt[1:]+'k'] if audio else [
-            '-map','0:V:0','-map','0:a:0?','-vf',f"scale=w='min(1920,iw)':h='min({fmt[1:]},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-            '-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-crf','23','-c:a','aac','-movflags','+faststart']
-        subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-threads','1','-filter_threads','1','-protocol_whitelist','file',
-            '-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac,avi','-i',str(src),
-            '-map_metadata','-1',*opts,'-threads','1',str(out)],env={'PATH':os.environ['PATH']},check=True,timeout=900,stderr=subprocess.DEVNULL)
-        if out.stat().st_size<128: raise ValueError()
-        state.update(ready=True,path=out,message='Pronto')
-    except Exception:
-        state.update(error=True,message='Não foi possível converter. Confira se há uma faixa de áudio ou vídeo compatível com o formato escolhido.')
-    finally:
-        src.unlink(missing_ok=True)
         slot.release()
         time.sleep(1800)
         jobs.pop(j,None)
@@ -123,31 +98,6 @@ class Handler(BaseHTTPRequestHandler):
     def auth(self):
         return authorized(self.headers.get('Authorization',''))
     def do_POST(self):
-        if self.path.startswith('/convert/') and self.auth():
-            fmt=self.path[9:]
-            if fmt not in ('a128','a192','a320','v480','v720','v1080'): return self.reply({},400)
-            try: n=int(self.headers.get('Content-Length',0))
-            except ValueError: return self.reply({},400)
-            if not 0<n<=50*1024**2: return self.reply({},413)
-            if not slot.acquire(False): return self.reply({},429)
-            d=None
-            try:
-                self.connection.settimeout(90)
-                d=Path(tempfile.mkdtemp())
-                with (d/'input').open('wb') as f:
-                    while n:
-                        part=self.rfile.read(min(n,65536))
-                        if not part: raise ValueError()
-                        f.write(part)
-                        n-=len(part)
-                j=secrets.token_hex(24)
-                jobs[j]=dict(message='Convertendo arquivo…')
-                threading.Thread(target=convert,args=(j,d,fmt),daemon=True).start()
-            except Exception:
-                if d: shutil.rmtree(d,ignore_errors=True)
-                slot.release()
-                return self.reply({},400)
-            return self.reply(dict(id=j))
         if self.path!='/start' or not self.auth(): return self.reply({},403)
         try:
             n=int(self.headers.get('Content-Length',0))
@@ -155,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(n))
             fmt=data['format']
             playlist=data['list']
-            if type(playlist)!=bool or fmt not in ('a128','a192','a320','v480','v720','v1080'): raise ValueError()
+            if type(playlist)!=bool or fmt not in ('a128','a192','a320'): raise ValueError()
             url=target(data['url'],playlist)
         except (ValueError,TypeError,KeyError,AttributeError): return self.reply({},400)
         if not slot.acquire(False): return self.reply({},429)
@@ -175,7 +125,8 @@ class Handler(BaseHTTPRequestHandler):
         with path.open('rb') as f:
             self.send_response(200)
             self.send_header('Content-Type','application/octet-stream')
-            self.send_header('Content-Disposition','attachment; filename="FaixaLivre'+path.suffix+'"')
+            name=path.name if path.suffix=='.zip' else re.sub(r'^\d+ - ','',path.name)
+            self.send_header('Content-Disposition',f"""attachment; filename="FaixaLivre{path.suffix}"; filename*=UTF-8''{quote(name)}""")
             self.send_header('Content-Length',str(os.fstat(f.fileno()).st_size))
             self.end_headers()
             shutil.copyfileobj(f,self.wfile)
